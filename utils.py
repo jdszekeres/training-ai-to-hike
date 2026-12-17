@@ -1,10 +1,11 @@
 import math
+import os
 import time
-from mujoco import mujoco
-from mujoco._structs import MjModel
+
 import rasterio
 import requests
-import os
+from mujoco import mujoco
+from mujoco._structs import MjModel
 
 # Approximate metres per degree of latitude/longitude (WGS84).
 M_PER_DEG_LAT = 110574.0
@@ -20,9 +21,10 @@ def download_file(url, local_filename):
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
 
     # Write the content to a local file
+
+
     with open(local_path, 'wb+') as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
+        f.writelines(response.iter_content(chunk_size=8192))
 
     return local_path
 
@@ -40,7 +42,7 @@ def overpass_query(query, count = 0):
     response = requests.post(url, data={'data': query}, headers={'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'RLHiking/1.0 (jdszekeres@gmail.com)'})
     if response.status_code == 502:
         if count >= 5:
-            raise Exception("Overpass API is down or not responding after multiple attempts.")
+            raise RuntimeError("Overpass API returned 502 Bad Gateway too many times. Please try again later.")
         time.sleep(10 ** count)  # Exponential backoff
         return overpass_query(query, count + 1)  # Retry the query
         
@@ -72,7 +74,27 @@ def import_mujoco_xml_to_spec(spec, xml_string, frame_name="imported_frame"):
     return spec
 
 
-
+def haversine(lat1, lon1, lat2, lon2):
+    """
+    Calculate the great-circle distance between two points on the Earth specified in decimal degrees.
+    
+    Parameters:
+    lat1, lon1: Latitude and Longitude of point 1 (in decimal degrees)
+    lat2, lon2: Latitude and Longitude of point 2 (in decimal degrees)
+    
+    Returns:
+    Distance in meters between the two points.
+    """
+    # Convert decimal degrees to radians
+    lat1, lon1, lat2, lon2 = map(math.radians, [lat1, lon1, lat2, lon2])
+    
+    # Haversine formula
+    dlon = lon2 - lon1 
+    dlat = lat2 - lat1 
+    a = math.sin(dlat/2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon/2)**2
+    c = 2 * math.asin(math.sqrt(a)) 
+    r = 6371000  # Radius of Earth in meters
+    return c * r
 
 
 class CoordinateSystem:
