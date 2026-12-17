@@ -9,6 +9,7 @@ of tiles: one row per level (flat, HILL_LEVELS hills, then real-DEM crops along
 the trail) with N_VARIANTS tiles each. Every robot spawns at the centre of a
 random tile of its level. Robots in different worlds never touch each other.
 """
+from functools import lru_cache
 import math
 import os
 import time
@@ -63,7 +64,7 @@ TILE = int(TILE_M / CELL_M)  # heightfield samples per tile edge
 SENSORS = ("imu-torso-angular-velocity", "imu-torso-linear-acceleration",
            "imu-pelvis-angular-velocity", "imu-pelvis-linear-acceleration")
 
-
+@lru_cache(maxsize=1)
 def _hill_row(relief, sigma):
   """A row of hill tiles: fractal noise (512 x 512 samples 2 m apart), cropped and resampled."""
   noise = generate_fractal_noise_2d((512, 512), (4, 4), octaves=6, persistence=0.5, lacunarity=2)
@@ -71,7 +72,7 @@ def _hill_row(relief, sigma):
   strip = hills[:int(TILE_M / 2), :int(N_VARIANTS * TILE_M / 2)]
   return ndimage.zoom(strip, 2.0 / CELL_M, order=1)
 
-
+@lru_cache(maxsize=1)
 def _dem_row(dem_file):
   """A row of real-terrain tiles, each a TILE_M square of the DEM centred on a point of the Mount Whitney Trail."""
   trails_file = os.path.join("data", os.path.splitext(os.path.basename(dem_file))[0] + "_trails.json")
@@ -96,7 +97,7 @@ def _dem_row(dem_file):
       # GeoTIFF row 0 is north; heightfield row 0 is south
   return np.concatenate(tiles, axis=1)
 
-
+@lru_cache(maxsize=1)
 def build_terrain_grid(dem_file):
   """Heights in metres, shape (levels * TILE, N_VARIANTS * TILE); row block k holds curriculum level k."""
   rows = []
@@ -292,20 +293,20 @@ class GpuTerrainVecEnv(VecEnv):
     at_goal = dist_to_goal < 1.0
 
     reward = (
-        1.0 * alive * progress
-        + 0.5 * rbf((up_z - 1) ** 2, 0.5 / sqrt2)
-        + 0.2 * rbf((h - 0.75) ** 2, 0.25 / sqrt2)
-        + 0.1 * rbf(((q[:, 7:19] - self.home[:12]) ** 2).sum(1), 0.5 / sqrt2)
-        + 0.5 * alive * rbf(((speed * goal_dir - expected_speed[:, None]) ** 2).sum(1), 1.5 / sqrt2)
-        + 0.5 * alive
-        - 0.01 * (v[:, 3:5] ** 2).sum(1)
-        - 0.1 * v[:, 2] ** 2
-        - 0.01 * (action ** 2).sum(1)
-        - 0.0002 * downright * (self.act_force * self.act_vel).abs().sum(1)
-        - 0.000001 * downright * (self.act_force ** 2).sum(1)
-        - 0.05 * ((q[:, 22:36] - self.home[15:29]) ** 2).sum(1)
-        - 0.002 * ((action - self.prev_action) ** 2).sum(1)
-        + 100.0 * at_goal
+        1.0 * alive * progress # forward progress along the trail
+        + 0.5 * rbf((up_z - 1) ** 2, 0.5 / sqrt2) # upright torso
+        + 0.2 * rbf((h - 0.75) ** 2, 0.25 / sqrt2) # pelvis height above ground
+        + 0.1 * rbf(((q[:, 7:19] - self.home[:12]) ** 2).sum(1), 0.5 / sqrt2) # leg joints near home
+        + 0.5 * alive * rbf(((speed * goal_dir - expected_speed[:, None]) ** 2).sum(1), 1.5 / sqrt2) # speed along the trail matches Tobler's hiking function
+        + 0.5 * alive # points for just being alive
+        - 0.01 * (v[:, 3:5] ** 2).sum(1) # penalize yaw and pitch angular velocity
+        - 0.1 * v[:, 2] ** 2 # penalize vertical velocity
+        - 0.01 * (action ** 2).sum(1) # penalize large actions
+        - 0.0002 * downright * (self.act_force * self.act_vel).abs().sum(1) # penalize power usage, P=F·v
+        - 0.000001 * downright * (self.act_force ** 2).sum(1) # penalize large actuator forces
+        - 0.05 * ((q[:, 22:36] - self.home[15:29]) ** 2).sum(1) # penalize arm joints far from home
+        - 0.002 * ((action - self.prev_action) ** 2).sum(1) # penalize large changes in action (jerk) 
+        + 100.0 * at_goal # points for reaching the goal
     )
     self.prev_position = xy.clone()
     info = {"is_fallen": fallen, "dist_traveled": (xy - self.start).norm(dim=1),
