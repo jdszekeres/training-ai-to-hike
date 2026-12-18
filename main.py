@@ -19,12 +19,7 @@ OPENTOPO_API_KEY = os.getenv("OPENTOPO_API_KEY")
 
 
 if __name__ == "__main__":
-    # This is the WGS84 bounding box format: (lon1, lat1, lon2, lat2)
-    BOUNDING_BOX = (-118.392068, 36.534354, -118.228898, 36.616395) # Mount Whitney area
-
-    NAME="WHITNEY"
-    SAVE_PATH = os.path.join("checkpoints", "ppo_hike")
-
+    from config import BOUNDING_BOX, NAME, SAVE_PATH, start_coordinates
 
     start_coordinates = utils.CoordinateSystem.from_lat_lon(36.586889, -118.240045) # Whitney Portal
 

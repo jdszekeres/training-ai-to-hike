@@ -61,6 +61,8 @@ TILE_M = 64.0     # tile edge length in metres
 CELL_M = 0.25     # heightfield spacing in metres
 N_VARIANTS = 8    # tiles per curriculum level
 TILE = int(TILE_M / CELL_M)  # heightfield samples per tile edge
+# whole_dem mode resamples the entire DEM to at most this many heightfield
+PREVIEW_MAX_CELLS = 15_000_000
 SENSORS = ("imu-torso-angular-velocity", "imu-torso-linear-acceleration",
            "imu-pelvis-angular-velocity", "imu-pelvis-linear-acceleration")
 
@@ -72,14 +74,33 @@ def _hill_row(relief, sigma):
   strip = hills[:int(TILE_M / 2), :int(N_VARIANTS * TILE_M / 2)]
   return ndimage.zoom(strip, 2.0 / CELL_M, order=1)
 
-@lru_cache(maxsize=1)
-def _dem_row(dem_file):
-  """A row of real-terrain tiles, each a TILE_M square of the DEM centred on a point of the Mount Whitney Trail."""
+def _trail_points(dem_file):
+  """(lat, lon) points of the Mount Whitney Trail, from the trails file cached by terrain.buildWorldModel."""
   trails_file = os.path.join("data", os.path.splitext(os.path.basename(dem_file))[0] + "_trails.json")
-  with open(trails_file, "rb") as f:  # cached by terrain.buildWorldModel
+  with open(trails_file, "rb") as f:
     points = trail._getTrailGeometry(trail.findTrail(orjson.loads(f.read())))
   if not points:
     raise ValueError(f"{trail.TARGET!r} not found in {trails_file}")
+  return points
+
+@lru_cache(maxsize=1)
+def _whole_dem(dem_file):
+  """The whole DEM as heights in metres (row 0 = south) on a square grid, and that grid's cell size."""
+  _, nrow, ncol, dx_m, dy_m = CoordinateSystem._world_grid(dem_file)
+  w, h = (ncol - 1) * dx_m, (nrow - 1) * dy_m
+  cell = max(CELL_M, math.sqrt(w * h / PREVIEW_MAX_CELLS))
+  with rasterio.open(dem_file) as ds:
+    a = ds.read(1).astype(np.float32)
+    if ds.nodata is not None:
+      a[a == ds.nodata] = np.nan
+  a = np.where(np.isfinite(a), a, np.nanmin(a))
+  a = ndimage.zoom(a, ((round(h / cell) + 1) / nrow, (round(w / cell) + 1) / ncol), order=1, mode="nearest")
+  return np.flipud(a - a.min()).astype(np.float32), cell # type: ignore
+
+@lru_cache(maxsize=1)
+def _dem_row(dem_file):
+  """A row of real-terrain tiles, each a TILE_M square of the DEM centred on a point of the Mount Whitney Trail."""
+  points = _trail_points(dem_file)
   _, _, _, dx_m, dy_m = CoordinateSystem._world_grid(dem_file)
   w, h = math.ceil(TILE_M / dx_m), math.ceil(TILE_M / dy_m)
   tiles = []
@@ -101,6 +122,7 @@ def _dem_row(dem_file):
 def build_terrain_grid(dem_file):
   """Heights in metres, shape (levels * TILE, N_VARIANTS * TILE); row block k holds curriculum level k."""
   rows = []
+  
   for level in range(MAX_TERRAIN_LEVEL + 1):
     if level in HILL_LEVELS:
       rows.append(_hill_row(*HILL_LEVELS[level]))
@@ -115,7 +137,8 @@ def build_terrain_grid(dem_file):
 
 class GpuTerrainVecEnv(VecEnv):
   def __init__(self, n_envs, episode_length=1000, preview=False, seed=0, dem_file=None,
-               step_dt=0.02, action_scale=0.5, reset_noise=0.05, device="cuda:0"):
+               step_dt=0.02, action_scale=0.5, reset_noise=0.05, device="cuda:0", whole_dem=False):
+    """whole_dem: use the entire DEM instead of the curriculum grid and spawn every robot at the trailhead."""
     if not torch.cuda.is_available():
       raise RuntimeError("GpuTerrainVecEnv needs a CUDA GPU (MuJoCo Warp); there is no CPU fallback.")
     self.device = torch.device(device)
@@ -127,12 +150,20 @@ class GpuTerrainVecEnv(VecEnv):
     np.random.seed(seed)  # perlin_numpy draws from numpy's global RNG
 
     # --- Terrain grid and model ---------------------------------------------------
-    heights = build_terrain_grid(dem_file)
+    self.whole_dem = whole_dem
+    heights, self.cell = _whole_dem(dem_file) if whole_dem else (build_terrain_grid(dem_file), CELL_M)
     relief = max(float(heights.max()), 0.1)
     nrow, ncol = heights.shape
-    self.half_x, self.half_y = (ncol - 1) * CELL_M / 2, (nrow - 1) * CELL_M / 2
+    self.half_x, self.half_y = (ncol - 1) * self.cell / 2, (nrow - 1) * self.cell / 2
     self.mjm = terrain.build_flat_world("terrain_grid", heights / relief, self.half_x, self.half_y, relief)
     self.heights = torch.as_tensor(heights, device=self.device)
+    if whole_dem:  # trailhead = the lower end of the trail (Whitney Portal, not the summit)
+      pts = _trail_points(dem_file)
+      if dem_file:
+        # Find the lower elevation of the trail's endpoints and use that as the trailhead.
+        ends = torch.tensor([CoordinateSystem(*p).to_world(dem_file) for p in (pts[0], pts[-1])],
+                            dtype=torch.float32, device=self.device)
+        self.trailhead = ends[self.ground(ends[:, 0], ends[:, 1]).argmin()]
 
     mjm = self.mjm
     self.n_frames = max(1, round(step_dt / mjm.opt.timestep))
@@ -183,16 +214,16 @@ class GpuTerrainVecEnv(VecEnv):
 
     self._reset_worlds(torch.arange(n_envs, device=self.device))
     obs_size = self._observe().shape[1]
-    super().__init__(n_envs, spaces.Box(-np.inf, np.inf, (obs_size,), np.float32),
-                     spaces.Box(-1.0, 1.0, (mjm.nu,), np.float32))
+    super().__init__(n_envs, spaces.Box(-np.inf, np.inf, (obs_size,), np.float64),
+                     spaces.Box(-1.0, 1.0, (mjm.nu,), np.float64))
 
   # --- Terrain ------------------------------------------------------------------------
   def ground(self, x, y):
     """World-frame ground z at world (x, y) tensors; bilinear, clamped to the grid's edge."""
     nrow, ncol = self.heights.shape
     # nan_to_num: a diverged world must not index out of bounds before step_wait resets it.
-    c = ((x + self.half_x) / CELL_M).nan_to_num(0.0).clamp(0, ncol - 1)
-    r = ((y + self.half_y) / CELL_M).nan_to_num(0.0).clamp(0, nrow - 1)
+    c = ((x + self.half_x) / self.cell).nan_to_num(0.0).clamp(0, ncol - 1)
+    r = ((y + self.half_y) / self.cell).nan_to_num(0.0).clamp(0, nrow - 1)
     c0, r0 = c.long().clamp(max=ncol - 2), r.long().clamp(max=nrow - 2)
     fc, fr = c - c0, r - r0
     h = self.heights
@@ -200,6 +231,11 @@ class GpuTerrainVecEnv(VecEnv):
             + h[r0 + 1, c0] * (1 - fc) * fr + h[r0 + 1, c0 + 1] * fc * fr)
 
   def set_level(self, level, indices=None):
+    if level > MAX_TERRAIN_LEVEL:
+      # we do full world for preview, so the curriculum level is irrelevant
+      self.level[indices if indices is not None else slice(None)] = MAX_TERRAIN_LEVEL
+      
+
     self.level[indices if indices is not None else slice(None)] = np.clip(level, 0, MAX_TERRAIN_LEVEL)
 
   # --- MDP ----------------------------------------------------------------------------
@@ -212,8 +248,9 @@ class GpuTerrainVecEnv(VecEnv):
     lower = self._rand(k) < 0.2  # occasionally replay an easier level
     lvl = torch.where(lower, (self._rand(k) * (lvl + 1)).long().clamp(max=MAX_TERRAIN_LEVEL), lvl)
     col = (self._rand(k) * N_VARIANTS).long().clamp(max=N_VARIANTS - 1)
-    origin = torch.stack([-self.half_x + (col * TILE + TILE // 2) * CELL_M,
-                          -self.half_y + (lvl * TILE + TILE // 2) * CELL_M], dim=1)
+    origin = (self.trailhead.expand(k, 2) if self.whole_dem else
+              torch.stack([-self.half_x + (col * TILE + TILE // 2) * CELL_M,
+                           -self.half_y + (lvl * TILE + TILE // 2) * CELL_M], dim=1))
     goal_range = torch.where(lvl <= 1, 5.0, 10.0)[:, None]
     goal_xy = origin + (self._rand(k, 2) * 2 - 1) * goal_range
 
@@ -334,7 +371,9 @@ class GpuTerrainVecEnv(VecEnv):
     self.prev_action = action
     self.steps += 1
     # A diverged simulation can't be recovered; end the episode instead of feeding NaNs to PPO.
-    bad = ~torch.isfinite(obs).all(dim=1)
+    # float32 + 5 solver iterations blows up through huge-but-finite values first; those poison VecNormalize's
+    # running variance and the advantages, so catch them too (a real G1 never exceeds ~30 rad/s or m/s).
+    bad = ~torch.isfinite(obs).all(dim=1) | ~torch.isfinite(reward) | (self.qvel.abs() > 100).any(dim=1)
     obs[bad], reward[bad] = 0.0, 0.0
     terminated |= bad
     truncated = (self.steps >= self.episode_length) & ~terminated
@@ -359,6 +398,7 @@ class GpuTerrainVecEnv(VecEnv):
 
   def _draw(self):
     """Shows world 0 in a passive MuJoCo viewer, at most 30 times per second."""
+    import mujoco
     now = time.perf_counter()
     if self._viewer_closed or now - self._last_sync < 1 / 30:
       return
@@ -375,9 +415,17 @@ class GpuTerrainVecEnv(VecEnv):
     if not self._viewer.is_running():  # window closed: keep training, stop drawing
       self._viewer_closed, self._viewer = True, None
       return
-    mjw.get_data_into(self._viewer_data, self.mjm, self.d, world_id=0)
+    # copy only the pose: after switch_to_terrain_model the viewer model differs from the sim's (extra cameras etc.)
+    self._viewer_data.qpos[:] = self.d.qpos.numpy()[0]
+    mujoco.mj_forward(self.mjm, self._viewer_data)
     self._viewer.sync()
 
+  def switch_to_terrain_model(self):
+    """Switches to the terrain model."""
+    if not self.whole_dem:
+      raise RuntimeError("heightfield_add_texture only works in whole dem mode.")
+    from config import BOUNDING_BOX, NAME, start_coordinates
+    self.mjm = terrain.buildWorldModel(BOUNDING_BOX[1], BOUNDING_BOX[0], BOUNDING_BOX[3], BOUNDING_BOX[2], NAME, player_pos=start_coordinates)[0]
   def close(self):
     if self._viewer is not None:
       self._viewer.close()
@@ -390,7 +438,7 @@ class GpuTerrainVecEnv(VecEnv):
     return [getattr(self, attr_name)] * len(self._indices(indices)) # type: ignore
 
   def set_attr(self, attr_name, value, indices=None):
-    setattr(self, attr_name, value)
+    setattr(self, attr_name, value) # type: ignore
 
   def env_method(self, method_name, *method_args, indices=None, **method_kwargs):
     getattr(self, method_name)(*method_args, indices=indices, **method_kwargs)

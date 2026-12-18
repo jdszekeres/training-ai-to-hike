@@ -178,7 +178,7 @@ def load_policy(save_path=None):
       vec_norm = pickle.load(f)
 
   def policy(obs):
-    obs = np.asarray(obs, dtype=np.float32)
+    obs = np.asarray(obs, dtype=np.float64)
     if vec_norm is not None:
       obs = vec_norm.normalize_obs(obs)
     action, _ = agent.predict(obs, deterministic=True)

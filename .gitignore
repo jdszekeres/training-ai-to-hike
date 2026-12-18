@@ -8,3 +8,4 @@ data/
 MUJOCO_LOG.TXT
 checkpoints/
 .ruff_cache
+data.zip
